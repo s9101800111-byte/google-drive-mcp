@@ -4,6 +4,8 @@ import type { slides_v1 } from 'googleapis';
 import type { ToolDefinition, ToolResult, ToolContext } from '../types.js';
 import { errorResponse } from '../types.js';
 import { uploadImageToDrive, deleteDriveFile } from '../utils/driveImageUpload.js';
+import { withRetry } from '../utils/retry.js';
+import { countOccurrences, diagnoseZeroMatch } from './findDiagnostics.js';
 
 // ---------------------------------------------------------------------------
 // Zod Schemas
@@ -146,8 +148,48 @@ const ReplaceAllTextInSlidesSchema = z.object({
   presentationId: z.string().min(1, "Presentation ID is required"),
   containsText: z.string().min(1, "containsText is required"),
   replaceText: z.string(),
-  matchCase: z.boolean().optional().default(false)
+  matchCase: z.boolean().optional().default(false),
+  expectedCount: z.number().int().min(1).optional()
 });
+
+// The count read for replaceAllTextInSlides' expectedCount asks for exactly the
+// surface the count walks, plus the revision the write is then locked to.
+const REPLACE_SURFACE_FIELDS =
+  'revisionId,slides(pageElements,slideProperties(notesPage(pageElements))),layouts(pageElements),masters(pageElements)';
+
+/**
+ * Every text container a Slides replaceAllText reaches, one string each:
+ * shapes and table cells on the slides, on their speaker-notes pages, and on
+ * the layouts and masters, recursing into groups. Checked against the live
+ * API: a match can run across paragraphs inside one container but never across
+ * two, so containers are counted separately rather than joined. The notes
+ * master is left out: the API cannot write to it, and the reference answers its
+ * id in pageObjectIds with a 400.
+ */
+function collectReplaceableTexts(presentation: slides_v1.Schema$Presentation): string[] {
+  const texts: string[] = [];
+  const textOf = (text: slides_v1.Schema$TextContent) =>
+    (text.textElements ?? []).map((te) => te.textRun?.content ?? '').join('');
+  const visit = (elements: slides_v1.Schema$PageElement[] | undefined) => {
+    for (const el of elements ?? []) {
+      if (el.shape?.text) texts.push(textOf(el.shape.text));
+      for (const row of el.table?.tableRows ?? []) {
+        for (const cell of row.tableCells ?? []) {
+          if (cell.text) texts.push(textOf(cell.text));
+        }
+      }
+      visit(el.elementGroup?.children);
+    }
+  };
+  for (const slide of presentation.slides ?? []) {
+    visit(slide.pageElements);
+    visit(slide.slideProperties?.notesPage?.pageElements);
+  }
+  for (const page of [...(presentation.layouts ?? []), ...(presentation.masters ?? [])]) {
+    visit(page.pageElements);
+  }
+  return texts;
+}
 
 const ExportSlideThumbnailSchema = z.object({
   presentationId: z.string().min(1, "Presentation ID is required"),
@@ -230,14 +272,19 @@ async function insertImageIntoSlide(
     };
   }
 
-  await slidesService.presentations.batchUpdate({
-    presentationId,
-    requestBody: {
-      requests: [{
-        createImage: { objectId, url: imageUrl, elementProperties },
-      }],
-    },
-  });
+  await withRetry(
+    (signal) => slidesService.presentations.batchUpdate({
+      presentationId,
+      requestBody: {
+        requests: [{
+          createImage: { objectId, url: imageUrl, elementProperties },
+        }],
+      },
+    }, { signal }),
+    { ...ctx.runtimeConfig, retryMax: 0 },
+    'slides.presentations.batchUpdate(createImage)',
+    ctx.log
+  );
 
   return {
     content: [{ type: 'text', text: `Inserted image into slide ${pageObjectId} (objectId: ${objectId})` }],
@@ -248,6 +295,34 @@ async function insertImageIntoSlide(
 // ---------------------------------------------------------------------------
 // Tool Definitions
 // ---------------------------------------------------------------------------
+
+const SetSlideVisibilitySchema = z.object({
+  presentationId: z.string().min(1, "Presentation ID is required"),
+  slideObjectIds: z.array(z.string().min(1)).min(1, "At least one slide object ID is required"),
+  skipped: z.boolean(),
+});
+
+const ReplaceSlideImageSchema = z.object({
+  presentationId: z.string().min(1, "Presentation ID is required"),
+  imageObjectId: z.string().min(1, "Image object ID is required"),
+  imageUrl: z.string().url().optional(),
+  localImagePath: z.string().min(1).optional(),
+  replaceMethod: z.enum(['CENTER_INSIDE', 'CENTER_CROP']).optional().default('CENTER_INSIDE'),
+}).refine((d) => (d.imageUrl !== undefined) !== (d.localImagePath !== undefined), {
+  message: "Provide exactly one of imageUrl or localImagePath",
+});
+
+const SetElementZOrderSchema = z.object({
+  presentationId: z.string().min(1, "Presentation ID is required"),
+  pageElementObjectIds: z.array(z.string().min(1)).min(1, "At least one element object ID is required"),
+  operation: z.enum(['BRING_TO_FRONT', 'BRING_FORWARD', 'SEND_BACKWARD', 'SEND_TO_BACK']),
+});
+
+const SetElementTextSchema = z.object({
+  presentationId: z.string().min(1, "Presentation ID is required"),
+  objectId: z.string().min(1, "Object ID is required"),
+  text: z.string(),
+});
 
 export const toolDefinitions: ToolDefinition[] = [
   {
@@ -537,14 +612,15 @@ export const toolDefinitions: ToolDefinition[] = [
   },
   {
     name: "replaceAllTextInSlides",
-    description: "Replace all matching text across presentation slides",
+    description: "Replace all matching text across a presentation. It reaches slides, speaker notes, layouts and masters, so a match on a layout or master changes every slide that uses it. A match can run across paragraphs inside one text box or table cell, never across two. Pass expectedCount to refuse the write when the count differs.",
     inputSchema: {
       type: "object",
       properties: {
         presentationId: { type: "string", description: "Presentation ID" },
         containsText: { type: "string", description: "Text to find" },
         replaceText: { type: "string", description: "Replacement text" },
-        matchCase: { type: "boolean", description: "Case-sensitive match" }
+        matchCase: { type: "boolean", description: "Case-sensitive match" },
+        expectedCount: { type: "number", description: "Optional safety guard: the exact number of occurrences you expect to replace, counted across slides, speaker notes, layouts and masters before writing. On a mismatch the call aborts without modifying the presentation; on a match the write is locked to the revision that was counted, so an edit landing in between fails the write instead of changing an unchecked number of matches. Costs one extra presentation read." }
       },
       required: ["presentationId", "containsText", "replaceText"]
     }
@@ -637,6 +713,60 @@ export const toolDefinitions: ToolDefinition[] = [
       required: ["presentationId", "pageObjectId", "localImagePath"]
     }
   },
+  {
+    name: "setSlideVisibility",
+    description: "Show or hide (skip) slides in one atomic call. Hidden slides are skipped in present mode and PDF export.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        presentationId: { type: "string", description: "Presentation ID" },
+        slideObjectIds: { type: "array", items: { type: "string" }, description: "Slide object IDs to change" },
+        skipped: { type: "boolean", description: "true = hide (skip) the slides, false = show them" }
+      },
+      required: ["presentationId", "slideObjectIds", "skipped"]
+    }
+  },
+  {
+    name: "replaceSlideImage",
+    description: "Replace an existing image in place, preserving its layering (z-order), position, size, and crop. Unlike delete+insert, which lands the new image on top of the stack, this keeps the image under any overlaid text.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        presentationId: { type: "string", description: "Presentation ID" },
+        imageObjectId: { type: "string", description: "Object ID of the image to replace (from getSlideElementInfo)" },
+        imageUrl: { type: "string", description: "Publicly accessible URL of the replacement image (use this OR localImagePath)" },
+        localImagePath: { type: "string", description: "Absolute path to a local replacement image (uploaded to Drive briefly, then cleaned up)" },
+        replaceMethod: { type: "string", enum: ["CENTER_INSIDE", "CENTER_CROP"], description: "How the new image fits the existing bounds (default: CENTER_INSIDE)" }
+      },
+      required: ["presentationId", "imageObjectId"]
+    }
+  },
+  {
+    name: "setElementZOrder",
+    description: "Change the stacking order of page elements (updatePageElementsZOrder). Inserted images land on top of the stack and can cover overlay text — send them backward or to the back. All elements must be on the same page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        presentationId: { type: "string", description: "Presentation ID" },
+        pageElementObjectIds: { type: "array", items: { type: "string" }, description: "Element object IDs to reorder (same page)" },
+        operation: { type: "string", enum: ["BRING_TO_FRONT", "BRING_FORWARD", "SEND_BACKWARD", "SEND_TO_BACK"], description: "Z-order operation applied to the elements" }
+      },
+      required: ["presentationId", "pageElementObjectIds", "operation"]
+    }
+  },
+  {
+    name: "setElementText",
+    description: "Replace the entire text of one shape/text box by objectId (element-scoped delete+insert in one atomic call). Unlike replaceAllTextInSlides, this cannot hit other slides, masters, or layouts, and does not depend on matching existing text. Pass empty text to clear the element.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        presentationId: { type: "string", description: "Presentation ID" },
+        objectId: { type: "string", description: "Object ID of the shape or text box (from getSlideElementInfo / getGoogleSlidesContent)" },
+        text: { type: "string", description: "New text content (empty string clears the element)" }
+      },
+      required: ["presentationId", "objectId", "text"]
+    }
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -669,35 +799,55 @@ export async function handleTool(
       }
 
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
-      const presentation = await slidesService.presentations.create({
-        requestBody: { title: a.name },
-      });
+      const presentation = await withRetry(
+        (signal) => slidesService.presentations.create({
+          requestBody: { title: a.name },
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.create',
+        ctx.log
+      );
 
-      await ctx.getDrive().files.update({
-        fileId: presentation.data.presentationId!,
-        addParents: parentFolderId,
-        removeParents: 'root',
-        supportsAllDrives: true
-      });
+      await withRetry(
+        (signal) => ctx.getDrive().files.update({
+          fileId: presentation.data.presentationId!,
+          addParents: parentFolderId,
+          removeParents: 'root',
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.update(reparent)',
+        ctx.log
+      );
 
       for (const slide of a.slides) {
         const slideObjectId = `slide_${uuidv4().substring(0, 8)}`;
-        await slidesService.presentations.batchUpdate({
-          presentationId: presentation.data.presentationId!,
-          requestBody: {
-            requests: [{
-              createSlide: {
-                objectId: slideObjectId,
-                slideLayoutReference: { predefinedLayout: 'TITLE_AND_BODY' },
-              }
-            }]
-          },
-        });
+        await withRetry(
+          (signal) => slidesService.presentations.batchUpdate({
+            presentationId: presentation.data.presentationId!,
+            requestBody: {
+              requests: [{
+                createSlide: {
+                  objectId: slideObjectId,
+                  slideLayoutReference: { predefinedLayout: 'TITLE_AND_BODY' },
+                }
+              }]
+            },
+          }, { signal }),
+          { ...ctx.runtimeConfig, retryMax: 0 },
+          'slides.presentations.batchUpdate(createSlide)',
+          ctx.log
+        );
 
-        const slidePage = await slidesService.presentations.pages.get({
-          presentationId: presentation.data.presentationId!,
-          pageObjectId: slideObjectId,
-        });
+        const slidePage = await withRetry(
+          (signal) => slidesService.presentations.pages.get({
+            presentationId: presentation.data.presentationId!,
+            pageObjectId: slideObjectId,
+          }, { signal }),
+          ctx.runtimeConfig,
+          'slides.presentations.pages.get',
+          ctx.log
+        );
 
         let titlePlaceholderId = '';
         let bodyPlaceholderId = '';
@@ -709,15 +859,20 @@ export async function handleTool(
           }
         });
 
-        await slidesService.presentations.batchUpdate({
-          presentationId: presentation.data.presentationId!,
-          requestBody: {
-            requests: [
-              { insertText: { objectId: titlePlaceholderId, text: slide.title, insertionIndex: 0 } },
-              { insertText: { objectId: bodyPlaceholderId, text: slide.content, insertionIndex: 0 } }
-            ]
-          },
-        });
+        await withRetry(
+          (signal) => slidesService.presentations.batchUpdate({
+            presentationId: presentation.data.presentationId!,
+            requestBody: {
+              requests: [
+                { insertText: { objectId: titlePlaceholderId, text: slide.title, insertionIndex: 0 } },
+                { insertText: { objectId: bodyPlaceholderId, text: slide.content, insertionIndex: 0 } }
+              ]
+            },
+          }, { signal }),
+          { ...ctx.runtimeConfig, retryMax: 0 },
+          'slides.presentations.batchUpdate(insertText)',
+          ctx.log
+        );
       }
 
       return {
@@ -739,9 +894,14 @@ export async function handleTool(
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
 
       // Get current presentation details
-      const currentPresentation = await slidesService.presentations.get({
-        presentationId: a.presentationId
-      });
+      const currentPresentation = await withRetry(
+        (signal) => slidesService.presentations.get({
+          presentationId: a.presentationId
+        }, { signal }),
+        ctx.runtimeConfig,
+        'slides.presentations.get',
+        ctx.log
+      );
 
       if (!currentPresentation.data.slides) {
         return errorResponse("No slides found in presentation");
@@ -840,19 +1000,29 @@ export async function handleTool(
       }
 
       // Execute the batch update
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: { requests }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: { requests }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(rebuildSlides)',
+        ctx.log
+      );
 
       // If we have additional slides, add their content
       if (a.slides.length > 1) {
         const contentRequests: any[] = [];
 
         // Get updated presentation to find the new slide IDs
-        const updatedPresentation = await slidesService.presentations.get({
-          presentationId: a.presentationId
-        });
+        const updatedPresentation = await withRetry(
+          (signal) => slidesService.presentations.get({
+            presentationId: a.presentationId
+          }, { signal }),
+          ctx.runtimeConfig,
+          'slides.presentations.get',
+          ctx.log
+        );
 
         // Add content to the new slides (starting from the second slide in our args)
         for (let i = 1; i < a.slides.length && updatedPresentation.data.slides; i++) {
@@ -885,10 +1055,15 @@ export async function handleTool(
         }
 
         if (contentRequests.length > 0) {
-          await slidesService.presentations.batchUpdate({
-            presentationId: a.presentationId,
-            requestBody: { requests: contentRequests }
-          });
+          await withRetry(
+            (signal) => slidesService.presentations.batchUpdate({
+              presentationId: a.presentationId,
+              requestBody: { requests: contentRequests }
+            }, { signal }),
+            { ...ctx.runtimeConfig, retryMax: 0 },
+            'slides.presentations.batchUpdate(newSlideContent)',
+            ctx.log
+          );
         }
       }
 
@@ -909,9 +1084,14 @@ export async function handleTool(
       const a = validation.data;
 
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
-      const presentation = await slidesService.presentations.get({
-        presentationId: a.presentationId
-      });
+      const presentation = await withRetry(
+        (signal) => slidesService.presentations.get({
+          presentationId: a.presentationId
+        }, { signal }),
+        ctx.runtimeConfig,
+        'slides.presentations.get',
+        ctx.log
+      );
 
       if (!presentation.data.slides) {
         return errorResponse("No slides found in presentation");
@@ -1041,10 +1221,15 @@ export async function handleTool(
         updateRequest.updateTextStyle.textRange = { type: 'ALL' };
       }
 
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: { requests: [updateRequest] }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: { requests: [updateRequest] }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(updateTextStyle)',
+        ctx.log
+      );
 
       return {
         content: [{ type: "text", text: `Applied text formatting to object ${a.objectId}` }],
@@ -1110,10 +1295,15 @@ export async function handleTool(
         return errorResponse("No formatting options specified");
       }
 
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: { requests }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: { requests }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(updateParagraphStyle)',
+        ctx.log
+      );
 
       return {
         content: [{ type: "text", text: `Applied paragraph formatting to object ${a.objectId}` }],
@@ -1188,18 +1378,23 @@ export async function handleTool(
         return errorResponse("No styling options specified");
       }
 
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: {
-          requests: [{
-            updateShapeProperties: {
-              objectId: a.objectId,
-              shapeProperties,
-              fields: fields.join(',')
-            }
-          }]
-        }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: {
+            requests: [{
+              updateShapeProperties: {
+                objectId: a.objectId,
+                shapeProperties,
+                fields: fields.join(',')
+              }
+            }]
+          }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(updateShapeProperties)',
+        ctx.log
+      );
 
       return {
         content: [{ type: "text", text: `Applied styling to shape ${a.objectId}` }],
@@ -1236,10 +1431,15 @@ export async function handleTool(
         }
       }));
 
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: { requests }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: { requests }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(updatePageProperties)',
+        ctx.log
+      );
 
       return {
         content: [{ type: "text", text: `Set background color for ${a.pageObjectIds.length} slide(s)` }],
@@ -1322,10 +1522,15 @@ export async function handleTool(
         }
       }
 
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: { requests }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: { requests }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(createTextBox)',
+        ctx.log
+      );
 
       return {
         content: [{ type: "text", text: `Created text box with ID: ${elementId}` }],
@@ -1390,10 +1595,15 @@ export async function handleTool(
         });
       }
 
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: { requests }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: { requests }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(createShape)',
+        ctx.log
+      );
 
       return {
         content: [{ type: "text", text: `Created ${a.shapeType} shape with ID: ${elementId}` }],
@@ -1411,9 +1621,14 @@ export async function handleTool(
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
 
       // Get the presentation to access the slide
-      const presentation = await slidesService.presentations.get({
-        presentationId: a.presentationId
-      });
+      const presentation = await withRetry(
+        (signal) => slidesService.presentations.get({
+          presentationId: a.presentationId
+        }, { signal }),
+        ctx.runtimeConfig,
+        'slides.presentations.get',
+        ctx.log
+      );
 
       if (!presentation.data.slides || a.slideIndex >= presentation.data.slides.length) {
         return errorResponse(`Slide index ${a.slideIndex} not found in presentation (has ${presentation.data.slides?.length ?? 0} slides)`);
@@ -1487,9 +1702,14 @@ export async function handleTool(
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
 
       // Get the presentation to access the slide
-      const presentation = await slidesService.presentations.get({
-        presentationId: a.presentationId
-      });
+      const presentation = await withRetry(
+        (signal) => slidesService.presentations.get({
+          presentationId: a.presentationId
+        }, { signal }),
+        ctx.runtimeConfig,
+        'slides.presentations.get',
+        ctx.log
+      );
 
       if (!presentation.data.slides || a.slideIndex >= presentation.data.slides.length) {
         return errorResponse(`Slide index ${a.slideIndex} not found in presentation (has ${presentation.data.slides?.length ?? 0} slides)`);
@@ -1523,10 +1743,15 @@ export async function handleTool(
 
       requests.push({ insertText: { objectId: notesObjectId, text: a.notes, insertionIndex: 0 } });
 
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: { requests }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: { requests }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(speakerNotes)',
+        ctx.log
+      );
 
       return {
         content: [{ type: "text", text: `Successfully updated speaker notes for slide ${a.slideIndex}` }],
@@ -1540,12 +1765,17 @@ export async function handleTool(
       const a = validation.data;
 
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: {
-          requests: [{ deleteObject: { objectId: a.slideObjectId } }]
-        }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: {
+            requests: [{ deleteObject: { objectId: a.slideObjectId } }]
+          }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(deleteSlide)',
+        ctx.log
+      );
 
       return {
         content: [{ type: 'text', text: `Deleted slide ${a.slideObjectId}` }],
@@ -1559,12 +1789,17 @@ export async function handleTool(
       const a = validation.data;
 
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
-      const response = await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: {
-          requests: [{ duplicateObject: { objectId: a.slideObjectId } }]
-        }
-      });
+      const response = await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: {
+            requests: [{ duplicateObject: { objectId: a.slideObjectId } }]
+          }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(duplicateObject)',
+        ctx.log
+      );
 
       const dupId = response.data.replies?.[0]?.duplicateObject?.objectId;
       return {
@@ -1579,17 +1814,22 @@ export async function handleTool(
       const a = validation.data;
 
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: {
-          requests: [{
-            updateSlidesPosition: {
-              slideObjectIds: a.slideObjectIds,
-              insertionIndex: a.insertionIndex,
-            }
-          }]
-        }
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: {
+            requests: [{
+              updateSlidesPosition: {
+                slideObjectIds: a.slideObjectIds,
+                insertionIndex: a.insertionIndex,
+              }
+            }]
+          }
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(updateSlidesPosition)',
+        ctx.log
+      );
 
       return {
         content: [{ type: 'text', text: `Reordered ${a.slideObjectIds.length} slide(s) to index ${a.insertionIndex}` }],
@@ -1603,24 +1843,79 @@ export async function handleTool(
       const a = validation.data;
 
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
-      const response = await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: {
-          requests: [{
-            replaceAllText: {
-              containsText: {
-                text: a.containsText,
-                matchCase: a.matchCase,
-              },
-              replaceText: a.replaceText,
-            }
-          }]
+
+      // expectedCount is a pre-write guard, as on findAndReplaceInDoc: count
+      // first and refuse to write on a mismatch. The write is then locked to
+      // the revision that was counted, so an edit landing in between fails the
+      // write instead of changing a number of matches nobody checked.
+      let counted: number | undefined;
+      let lock: string | undefined;
+      if (a.expectedCount !== undefined) {
+        const presentation = await withRetry(
+          (signal) => slidesService.presentations.get({ presentationId: a.presentationId, fields: REPLACE_SURFACE_FIELDS }, { signal }),
+          ctx.runtimeConfig,
+          'slides.presentations.get(replaceAllTextInSlides.expectedCount)',
+          ctx.log
+        );
+        const texts = collectReplaceableTexts(presentation.data);
+        counted = texts.reduce((n, text) => n + countOccurrences(text, a.containsText, a.matchCase), 0);
+        if (counted !== a.expectedCount) {
+          let message = `Aborted without writing: expectedCount=${a.expectedCount} but found ${counted} occurrence(s) of "${a.containsText}" across slides, speaker notes, layouts and masters.`;
+          if (counted === 0) {
+            const hint = diagnoseZeroMatch(texts.join('\n'), a.containsText, a.matchCase);
+            if (hint) message += `\nLikely cause: ${hint}.`;
+          } else if (counted > a.expectedCount) {
+            message += ' The extra matches may be elsewhere in the deck, and a match on a layout or master changes every slide that uses it. Use a longer, unique containsText.';
+          }
+          return { content: [{ type: 'text', text: message }], isError: true };
         }
-      });
+        lock = presentation.data.revisionId || undefined;
+      }
+
+      let response;
+      try {
+        response = await withRetry(
+          (signal) => slidesService.presentations.batchUpdate({
+            presentationId: a.presentationId,
+            requestBody: {
+              requests: [{
+                replaceAllText: {
+                  containsText: {
+                    text: a.containsText,
+                    matchCase: a.matchCase,
+                  },
+                  replaceText: a.replaceText,
+                }
+              }],
+              ...(lock !== undefined ? { writeControl: { requiredRevisionId: lock } } : {}),
+            }
+          }, { signal }),
+          { ...ctx.runtimeConfig, retryMax: 0 },
+          'slides.presentations.batchUpdate(replaceAllText)',
+          ctx.log
+        );
+      } catch (error: any) {
+        // A 400 on the locked write is the lock failing (Slides answers a stale
+        // requiredRevisionId with a 400, checked against the live API). As in
+        // the Docs multi-line path (#219), key on whether a lock was sent, not
+        // on Google's wording, and keep Google's message so a 400 from another
+        // cause stays diagnosable.
+        if (lock !== undefined && (error.status ?? error.code) === 400) {
+          throw new Error(
+            'The presentation changed between the count and the write (revision mismatch), so nothing was replaced. ' +
+              `Run it again to count afresh. (Google Slides API: ${error.message})`,
+          );
+        }
+        throw error;
+      }
 
       const count = response.data.replies?.[0]?.replaceAllText?.occurrencesChanged ?? 0;
+      let message = `Replaced ${count} occurrence(s) of "${a.containsText}" in slides.`;
+      if (counted !== undefined && count !== counted) {
+        message += `\nWARNING: ${counted} occurrence(s) were counted before writing, but the API changed ${count}. Re-read the presentation before further edits.`;
+      }
       return {
-        content: [{ type: 'text', text: `Replaced ${count} occurrence(s) of "${a.containsText}" in slides.` }],
+        content: [{ type: 'text', text: message }],
         isError: false,
       };
     }
@@ -1631,12 +1926,17 @@ export async function handleTool(
       const a = validation.data;
 
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
-      const response = await slidesService.presentations.pages.getThumbnail({
-        presentationId: a.presentationId,
-        pageObjectId: a.slideObjectId,
-        'thumbnailProperties.mimeType': a.mimeType,
-        'thumbnailProperties.thumbnailSize': a.size,
-      });
+      const response = await withRetry(
+        (signal) => slidesService.presentations.pages.getThumbnail({
+          presentationId: a.presentationId,
+          pageObjectId: a.slideObjectId,
+          'thumbnailProperties.mimeType': a.mimeType,
+          'thumbnailProperties.thumbnailSize': a.size,
+        }, { signal }),
+        ctx.runtimeConfig,
+        'slides.presentations.pages.getThumbnail',
+        ctx.log
+      );
 
       const url = response.data?.contentUrl;
       if (!url) return errorResponse('No thumbnail URL returned by Google Slides API.');
@@ -1655,10 +1955,15 @@ export async function handleTool(
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
 
       // Page size lives on the presentation; grab just that field.
-      const sizeOnly = await slidesService.presentations.get({
-        presentationId: a.presentationId,
-        fields: 'pageSize',
-      });
+      const sizeOnly = await withRetry(
+        (signal) => slidesService.presentations.get({
+          presentationId: a.presentationId,
+          fields: 'pageSize',
+        }, { signal }),
+        ctx.runtimeConfig,
+        'slides.presentations.get(pageSize)',
+        ctx.log
+      );
       const slideWidth = sizeOnly.data.pageSize?.width?.magnitude || 9144000;
       const slideHeight = sizeOnly.data.pageSize?.height?.magnitude || 6858000;
 
@@ -1666,17 +1971,27 @@ export async function handleTool(
       // only the fields of the slides we actually render.
       let slides: slides_v1.Schema$Page[] = [];
       if (a.slideObjectId) {
-        const page = await slidesService.presentations.pages.get({
-          presentationId: a.presentationId,
-          pageObjectId: a.slideObjectId,
-          fields: 'objectId,pageElements(objectId,transform,size,shape/shapeType,image)',
-        });
+        const page = await withRetry(
+          (signal) => slidesService.presentations.pages.get({
+            presentationId: a.presentationId,
+            pageObjectId: a.slideObjectId,
+            fields: 'objectId,pageElements(objectId,transform,size,shape/shapeType,image)',
+          }, { signal }),
+          ctx.runtimeConfig,
+          'slides.presentations.pages.get',
+          ctx.log
+        );
         slides = [page.data];
       } else {
-        const withSlides = await slidesService.presentations.get({
-          presentationId: a.presentationId,
-          fields: 'slides(objectId,pageElements(objectId,transform,size,shape/shapeType,image))',
-        });
+        const withSlides = await withRetry(
+          (signal) => slidesService.presentations.get({
+            presentationId: a.presentationId,
+            fields: 'slides(objectId,pageElements(objectId,transform,size,shape/shapeType,image))',
+          }, { signal }),
+          ctx.runtimeConfig,
+          'slides.presentations.get(elements)',
+          ctx.log
+        );
         slides = withSlides.data.slides || [];
       }
 
@@ -1716,10 +2031,15 @@ export async function handleTool(
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
 
       // Field-masked fetch: we only need each element's objectId/transform/size.
-      const pres = await slidesService.presentations.get({
-        presentationId: a.presentationId,
-        fields: 'slides(pageElements(objectId,transform,size))',
-      });
+      const pres = await withRetry(
+        (signal) => slidesService.presentations.get({
+          presentationId: a.presentationId,
+          fields: 'slides(pageElements(objectId,transform,size))',
+        }, { signal }),
+        ctx.runtimeConfig,
+        'slides.presentations.get(transforms)',
+        ctx.log
+      );
 
       let currentTransform: slides_v1.Schema$AffineTransform | null = null;
       let currentSize: slides_v1.Schema$Size | null = null;
@@ -1766,10 +2086,15 @@ export async function handleTool(
         },
       }];
 
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: { requests },
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: { requests },
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(updatePageElementTransform)',
+        ctx.log
+      );
 
       const didResize = a.width !== undefined || a.height !== undefined;
       const action = didResize ? 'Moved/resized' : 'Moved';
@@ -1785,12 +2110,17 @@ export async function handleTool(
       const a = validation.data;
 
       const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
-      await slidesService.presentations.batchUpdate({
-        presentationId: a.presentationId,
-        requestBody: {
-          requests: [{ deleteObject: { objectId: a.objectId } }],
-        },
-      });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: {
+            requests: [{ deleteObject: { objectId: a.objectId } }],
+          },
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(deleteElement)',
+        ctx.log
+      );
 
       return {
         content: [{ type: 'text', text: `Deleted element ${a.objectId}` }],
@@ -1831,6 +2161,191 @@ export async function handleTool(
         await deleteDriveFile(ctx, fileId).catch(() => {});
         throw err;
       }
+    }
+
+    case "setSlideVisibility": {
+      const validation = SetSlideVisibilitySchema.safeParse(args);
+      if (!validation.success) return errorResponse(validation.error.errors[0].message);
+      const a = validation.data;
+
+      const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: {
+            requests: a.slideObjectIds.map((objectId) => ({
+              updateSlideProperties: {
+                objectId,
+                slideProperties: { isSkipped: a.skipped },
+                fields: 'isSkipped',
+              },
+            })),
+          },
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(setSlideVisibility)',
+        ctx.log
+      );
+
+      return {
+        content: [{ type: 'text', text: `${a.skipped ? 'Hid' : 'Unhid'} ${a.slideObjectIds.length} slide(s): ${a.slideObjectIds.join(', ')}` }],
+        isError: false,
+      };
+    }
+
+    case "replaceSlideImage": {
+      const validation = ReplaceSlideImageSchema.safeParse(args);
+      if (!validation.success) return errorResponse(validation.error.errors[0].message);
+      const a = validation.data;
+
+      const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
+      const doReplace = async (url: string) => withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: {
+            requests: [{
+              replaceImage: {
+                imageObjectId: a.imageObjectId,
+                url,
+                imageReplaceMethod: a.replaceMethod,
+              },
+            }],
+          },
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(replaceImage)',
+        ctx.log
+      );
+
+      if (a.localImagePath) {
+        // Upload briefly as public so the Slides API can fetch the bytes, then
+        // clean up — Slides stores its own copy once the request returns.
+        const { fileId, webContentLink } = await uploadImageToDrive(ctx, a.localImagePath, {
+          makePublic: true,
+        });
+        try {
+          await doReplace(webContentLink);
+        } finally {
+          await deleteDriveFile(ctx, fileId).catch((err) =>
+            ctx.log(`replaceSlideImage: failed to delete intermediary Drive file ${fileId}`, err),
+          );
+        }
+      } else {
+        await doReplace(a.imageUrl!);
+      }
+
+      return {
+        content: [{ type: 'text', text: `Replaced image ${a.imageObjectId} in place (${a.replaceMethod}) — layering, position, size, and crop preserved` }],
+        isError: false,
+      };
+    }
+
+    case "setElementZOrder": {
+      const validation = SetElementZOrderSchema.safeParse(args);
+      if (!validation.success) return errorResponse(validation.error.errors[0].message);
+      const a = validation.data;
+
+      const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: {
+            requests: [{
+              updatePageElementsZOrder: {
+                pageElementObjectIds: a.pageElementObjectIds,
+                operation: a.operation,
+              },
+            }],
+          },
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(setElementZOrder)',
+        ctx.log
+      );
+
+      return {
+        content: [{ type: 'text', text: `Applied ${a.operation} to ${a.pageElementObjectIds.length} element(s): ${a.pageElementObjectIds.join(', ')}` }],
+        isError: false,
+      };
+    }
+
+    case "setElementText": {
+      const validation = SetElementTextSchema.safeParse(args);
+      if (!validation.success) return errorResponse(validation.error.errors[0].message);
+      const a = validation.data;
+
+      const slidesService = ctx.google.slides({ version: 'v1', auth: ctx.authClient });
+
+      // deleteText on an element with no existing text is an API error, so
+      // check whether the shape currently has any. Search slides, layouts, and
+      // masters (recursing into groups) — the setter works on any of them.
+      const pres = await withRetry(
+        (signal) => slidesService.presentations.get({
+          presentationId: a.presentationId,
+          fields: 'slides(pageElements(objectId,shape/text,elementGroup)),layouts(pageElements(objectId,shape/text,elementGroup)),masters(pageElements(objectId,shape/text,elementGroup))',
+        }, { signal }),
+        ctx.runtimeConfig,
+        'slides.presentations.get(setElementText)',
+        ctx.log
+      );
+
+      let found = false;
+      let hasText = false;
+      const visit = (elements: any[] | undefined) => {
+        for (const el of elements || []) {
+          if (el.objectId === a.objectId) {
+            found = true;
+            // autoText elements (slide numbers, dates) carry no textRun but are
+            // still text: counting only textRuns would read the shape as empty,
+            // skip deleteText, and insert the new copy in front of the
+            // auto-text rather than replacing it.
+            const elements: any[] = el.shape?.text?.textElements || [];
+            const content = elements.map((te: any) => te.textRun?.content || '').join('');
+            hasText = content.replace(/\n$/, '').length > 0 || elements.some((te: any) => te.autoText);
+            return;
+          }
+          if (el.elementGroup?.children) visit(el.elementGroup.children);
+          if (found) return;
+        }
+      };
+      for (const page of [...(pres.data.slides || []), ...(pres.data.layouts || []), ...(pres.data.masters || [])]) {
+        visit(page.pageElements as any[]);
+        if (found) break;
+      }
+
+      if (!found) {
+        return errorResponse(`Element ${a.objectId} not found in presentation (checked slides, layouts, and masters)`);
+      }
+
+      const requests: any[] = [];
+      if (hasText) {
+        requests.push({ deleteText: { objectId: a.objectId, textRange: { type: 'ALL' } } });
+      }
+      if (a.text.length > 0) {
+        requests.push({ insertText: { objectId: a.objectId, insertionIndex: 0, text: a.text } });
+      }
+      if (requests.length === 0) {
+        return {
+          content: [{ type: 'text', text: `Element ${a.objectId} already has no text — nothing to do` }],
+          isError: false,
+        };
+      }
+
+      await withRetry(
+        (signal) => slidesService.presentations.batchUpdate({
+          presentationId: a.presentationId,
+          requestBody: { requests },
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'slides.presentations.batchUpdate(setElementText)',
+        ctx.log
+      );
+
+      const action = a.text.length === 0 ? 'Cleared text of' : `Set text of`;
+      return {
+        content: [{ type: 'text', text: `${action} element ${a.objectId}${a.text.length ? ` (${a.text.length} chars)` : ''}` }],
+        isError: false,
+      };
     }
 
     default:

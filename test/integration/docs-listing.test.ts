@@ -25,14 +25,37 @@ describe('Docs listing tools', () => {
       }));
       const res = await callTool(ctx.client, 'listGoogleDocs', {});
       assert.equal(res.isError, false);
-      assert.ok(res.content[0].text.includes('My Document'));
+      assert.ok(res.content[0].text!.includes('My Document'));
+    });
+
+    it('passes corpora=allDrives so shared-drive docs are listed', async () => {
+      ctx.mocks.drive.service.files.list._setImpl(async () => ({ data: { files: [] } }));
+      await callTool(ctx.client, 'listGoogleDocs', {});
+      const listCalls = ctx.mocks.drive.tracker.getCalls('files.list');
+      const args = listCalls[listCalls.length - 1].args[0];
+      assert.equal(args.corpora, 'allDrives');
+      assert.equal(args.supportsAllDrives, true);
+      assert.equal(args.includeItemsFromAllDrives, true);
+      ctx.mocks.drive.service.files.list._resetImpl();
+    });
+
+    it('defaults to modifiedTime desc, not oldest-first (issue #167)', async () => {
+      ctx.mocks.drive.service.files.list._setImpl(async () => ({ data: { files: [] } }));
+      await callTool(ctx.client, 'listGoogleDocs', {});
+      const listCalls = ctx.mocks.drive.tracker.getCalls('files.list');
+      assert.equal(listCalls[listCalls.length - 1].args[0].orderBy, 'modifiedTime desc');
+
+      await callTool(ctx.client, 'listGoogleDocs', { orderBy: 'name' });
+      const afterExplicit = ctx.mocks.drive.tracker.getCalls('files.list');
+      assert.equal(afterExplicit[afterExplicit.length - 1].args[0].orderBy, 'name');
+      ctx.mocks.drive.service.files.list._resetImpl();
     });
 
     it('no results', async () => {
       ctx.mocks.drive.service.files.list._setImpl(async () => ({ data: { files: [] } }));
       const res = await callTool(ctx.client, 'listGoogleDocs', {});
       assert.equal(res.isError, false);
-      assert.ok(res.content[0].text.includes('No Google Docs'));
+      assert.ok(res.content[0].text!.includes('No Google Docs'));
     });
   });
 
@@ -49,7 +72,30 @@ describe('Docs listing tools', () => {
       }));
       const res = await callTool(ctx.client, 'getDocumentInfo', { documentId: 'doc-1' });
       assert.equal(res.isError, false);
-      assert.ok(res.content[0].text.includes('My Document'));
+      assert.ok(res.content[0].text!.includes('My Document'));
+      assert.ok(res.content[0].text!.includes('**Type:** application/vnd.google-apps.document'));
+    });
+
+    it('reports the file\'s real mimeType rather than assuming a Google Doc', async () => {
+      ctx.mocks.drive.service.files.get._setImpl(async () => ({
+        data: { id: 'f-1', name: 'notes.txt', mimeType: 'text/plain' },
+      }));
+      const res = await callTool(ctx.client, 'getDocumentInfo', { documentId: 'f-1' });
+      assert.equal(res.isError, false);
+      const text = res.content[0].text!;
+      assert.ok(text.includes('**Type:** text/plain'));
+      assert.ok(!text.includes('Google Document'));
+      ctx.mocks.drive.service.files.get._resetImpl();
+    });
+
+    it('passes supportsAllDrives so shared-drive documents resolve', async () => {
+      ctx.mocks.drive.service.files.get._setImpl(async () => ({
+        data: { id: 'doc-1', name: 'My Document', mimeType: 'application/vnd.google-apps.document' },
+      }));
+      await callTool(ctx.client, 'getDocumentInfo', { documentId: 'doc-1' });
+      const getCalls = ctx.mocks.drive.tracker.getCalls('files.get');
+      assert.equal(getCalls[getCalls.length - 1].args[0].supportsAllDrives, true);
+      ctx.mocks.drive.service.files.get._resetImpl();
     });
 
     it('validation error', async () => {

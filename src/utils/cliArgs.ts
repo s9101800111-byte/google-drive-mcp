@@ -1,17 +1,34 @@
 // cliArgs.ts
 export interface RuntimeConfig {
   apiTimeout: number;
+  /**
+   * Per-attempt timeout for an OAuth token refresh (ms). Kept separate from
+   * `apiTimeout`: a token POST is tiny and should fail fast, while API calls
+   * may legitimately stream large uploads/downloads for minutes. 0 disables.
+   */
+  tokenRefreshTimeout: number;
   retryMax: number;
   retryBaseDelay: number;
   disableResources: boolean;
+  /**
+   * Maximum accepted request body on the Streamable HTTP transport (bytes).
+   * The SDK's createMcpExpressApp leaves express.json() on body-parser's
+   * 100 KiB default, which a bulk sheets/docs batchUpdate exceeds routinely.
+   * Ignored by the stdio transport, which has no HTTP layer.
+   */
+  maxBodyBytes: number;
 }
 
-const DEFAULTS: RuntimeConfig = {
+export const RUNTIME_DEFAULTS: Readonly<RuntimeConfig> = {
   apiTimeout: 120_000,
+  tokenRefreshTimeout: 15_000,
   retryMax: 3,
   retryBaseDelay: 1_000,
   disableResources: false,
+  maxBodyBytes: 4 * 1024 * 1024,
 };
+
+const DEFAULTS = RUNTIME_DEFAULTS;
 
 function parseIntOr(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
@@ -27,7 +44,7 @@ function parseIntOr(value: string | undefined, fallback: number): number {
 const TRUTHY = new Set(['1', 'true', 'yes', 'on']);
 const FALSY = new Set(['0', 'false', 'no', 'off']);
 
-function parseBoolEnv(value: string | undefined, fallback: boolean): boolean {
+export function parseBoolEnv(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined) return fallback;
   const v = value.trim().toLowerCase();
   if (TRUTHY.has(v)) return true;
@@ -40,18 +57,27 @@ export function loadRuntimeConfig(argv: string[] = process.argv.slice(2)): Runti
 
   // Env vars fallback
   cfg.apiTimeout = parseIntOr(process.env.GOOGLE_DRIVE_MCP_API_TIMEOUT, cfg.apiTimeout);
+  cfg.tokenRefreshTimeout = parseIntOr(
+    process.env.GOOGLE_DRIVE_MCP_TOKEN_REFRESH_TIMEOUT,
+    cfg.tokenRefreshTimeout,
+  );
   cfg.retryMax = parseIntOr(process.env.GOOGLE_DRIVE_MCP_RETRY_MAX, cfg.retryMax);
   cfg.retryBaseDelay = parseIntOr(process.env.GOOGLE_DRIVE_MCP_RETRY_BASE_DELAY, cfg.retryBaseDelay);
   cfg.disableResources = parseBoolEnv(process.env.GOOGLE_DRIVE_MCP_DISABLE_RESOURCES, cfg.disableResources);
+  cfg.maxBodyBytes = parseIntOr(process.env.GOOGLE_DRIVE_MCP_MAX_BODY_BYTES, cfg.maxBodyBytes);
 
   // CLI args override (numeric flags: --key=value; boolean flags: presence)
   for (const arg of argv) {
     if (arg.startsWith('--api-timeout=')) {
       cfg.apiTimeout = parseIntOr(arg.split('=')[1], cfg.apiTimeout);
+    } else if (arg.startsWith('--token-refresh-timeout=')) {
+      cfg.tokenRefreshTimeout = parseIntOr(arg.split('=')[1], cfg.tokenRefreshTimeout);
     } else if (arg.startsWith('--retry-max=')) {
       cfg.retryMax = parseIntOr(arg.split('=')[1], cfg.retryMax);
     } else if (arg.startsWith('--retry-base-delay=')) {
       cfg.retryBaseDelay = parseIntOr(arg.split('=')[1], cfg.retryBaseDelay);
+    } else if (arg.startsWith('--max-body-bytes=')) {
+      cfg.maxBodyBytes = parseIntOr(arg.split('=')[1], cfg.maxBodyBytes);
     } else if (arg === '--no-resources') {
       cfg.disableResources = true;
     } else if (arg.startsWith('--no-resources=')) {
@@ -61,6 +87,13 @@ export function loadRuntimeConfig(argv: string[] = process.argv.slice(2)): Runti
       cfg.disableResources = parseBoolEnv(arg.split('=')[1], true);
     }
   }
+
+  // 0 means "off" for retryMax and apiTimeout, but there is no "off" to express
+  // here: express.json({ limit: 0 }) answers every POST with 413, including an
+  // empty object. Anything below one byte falls back to the default rather than
+  // bricking the HTTP transport. Placed after the CLI loop so a flag is covered
+  // as well as the environment variable.
+  if (cfg.maxBodyBytes < 1) cfg.maxBodyBytes = DEFAULTS.maxBodyBytes;
 
   return cfg;
 }

@@ -1,14 +1,31 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { fileURLToPath } from 'url';
 
-// Helper to get the project root directory reliably
+// Walk up from `startDir` to the nearest ancestor containing a package.json and
+// return it. This is robust to the build layout — bundled output is
+// `dist/index.js`, an unbundled build would be `dist/auth/utils.js`, and an
+// installed package lives at `node_modules/<pkg>/dist/index.js`; all resolve to
+// the package root. A previous hard-coded "up two levels" assumed the unbundled
+// `dist/auth/utils.js` path, so with the bundled `dist/index.js` it resolved to
+// the package's PARENT directory instead and the project-root fallback for
+// `gcp-oauth.keys.json` never matched. Exported for testing.
+export function findPackageRoot(startDir: string): string {
+  let dir = startDir;
+  const fsRoot = path.parse(dir).root;
+  while (true) {
+    if (fs.existsSync(path.join(dir, 'package.json'))) return dir;
+    if (dir === fsRoot) break;
+    dir = path.dirname(dir);
+  }
+  // Fallback to the legacy behavior if no package.json is found on the path.
+  return path.resolve(startDir, '..', '..');
+}
+
+// Helper to get the project root directory reliably.
 function getProjectRoot(): string {
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  // In build output (e.g., dist/auth/utils.js), __dirname is .../dist/auth
-  // Go up TWO levels to get the project root
-  const projectRoot = path.join(__dirname, "..", "..");
-  return path.resolve(projectRoot);
+  return findPackageRoot(path.dirname(fileURLToPath(import.meta.url)));
 }
 
 // Returns the config directory for google-drive-mcp, following XDG Base Directory spec.
@@ -63,6 +80,36 @@ export function getKeysFilePaths(): string[] {
   paths.push(path.join(projectRoot, "gcp-oauth.keys.json"));
 
   return paths;
+}
+
+/**
+ * Render an error for logging without leaking credential material.
+ *
+ * Passing raw errors to console.error is unsafe in the auth layer: gaxios
+ * errors carry the full request config (a token-refresh POST body embeds the
+ * refresh token and client secret), and JSON.parse SyntaxErrors echo fragments
+ * of the unparseable source — which for a token or credentials file is secret
+ * material. Extract only known-safe fields.
+ */
+export function describeErrorForLog(err: unknown): string {
+  if (err instanceof SyntaxError) return 'SyntaxError: invalid JSON';
+  if (err === null || typeof err !== 'object') return String(err);
+  const e = err as {
+    name?: unknown;
+    message?: unknown;
+    code?: unknown;
+    response?: { status?: unknown; data?: { error?: unknown; error_description?: unknown } };
+  };
+  const parts: string[] = [];
+  if (typeof e.message === 'string' && e.message.length > 0) parts.push(e.message);
+  else if (typeof e.name === 'string') parts.push(e.name);
+  if (e.code !== undefined) parts.push(`code=${String(e.code)}`);
+  if (e.response?.status !== undefined) parts.push(`status=${String(e.response.status)}`);
+  if (typeof e.response?.data?.error === 'string') parts.push(`error=${e.response.data.error}`);
+  if (typeof e.response?.data?.error_description === 'string') {
+    parts.push(`error_description=${e.response.data.error_description}`);
+  }
+  return parts.length > 0 ? parts.join(' ') : 'unknown error';
 }
 
 // Interface for OAuth credentials

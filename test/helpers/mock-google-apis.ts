@@ -29,12 +29,30 @@ export class CallTracker {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+// The real Google API reads the upload's media.body stream. Mirror that here so a
+// createReadStream (or any Readable) passed as media.body is fully consumed and closed
+// before the call resolves — otherwise a stream over a temp fixture can open the file
+// after the test deleted it, surfacing as async-activity-after-test-end.
+async function drainMediaBody(args: any[]) {
+  for (const a of args) {
+    const body = a?.media?.body;
+    if (body && typeof body.resume === 'function' && typeof body.on === 'function') {
+      await new Promise<void>((resolve) => {
+        body.on('end', resolve);
+        body.on('error', resolve);
+        body.resume();
+      });
+    }
+  }
+}
+
 function stub(tracker: CallTracker, name: string, defaultReturn: any = {}) {
   let impl: ((...a: any[]) => any) | null = null;
   const fn = async (...args: any[]) => {
     tracker.record(name, args);
+    await drainMediaBody(args);
     if (impl) return impl(...args);
-    return { data: typeof defaultReturn === 'function' ? defaultReturn() : defaultReturn };
+    return { data: typeof defaultReturn === 'function' ? defaultReturn(...args) : defaultReturn };
   };
   fn._setImpl = (f: (...a: any[]) => any) => {
     impl = f;
@@ -68,13 +86,26 @@ export function createDriveMock() {
   const drives = {
     list: stub(tracker, 'drives.list', { drives: [] }),
   };
+  const about = {
+    get: stub(tracker, 'about.get', {
+      user: { displayName: 'Test User', emailAddress: 'test-user@example.com' },
+      storageQuota: { limit: '16106127360', usage: '1024' },
+    }),
+  };
   const replies = {
     create: stub(tracker, 'replies.create', { id: 'reply-1', content: 'reply text' }),
   };
   const permissions = {
-    create: stub(tracker, 'permissions.create', { id: 'perm-1', role: 'reader', emailAddress: 'user@example.com', type: 'user' }),
+    // Echo the requested role and type: the handlers verify the applied role against
+    // the request, so a fixed default would make every non-'reader' request look
+    // like a Drive-side mismatch. Tests that want a mismatch override with _setImpl.
+    create: stub(tracker, 'permissions.create', (req?: any) => ({
+      id: 'perm-1', role: req?.requestBody?.role ?? 'reader', emailAddress: 'user@example.com', type: req?.requestBody?.type ?? 'user',
+    })),
     list: stub(tracker, 'permissions.list', { permissions: [{ id: 'perm-1', role: 'reader', emailAddress: 'user@example.com', type: 'user' }] }),
-    update: stub(tracker, 'permissions.update', { id: 'perm-1', role: 'commenter', emailAddress: 'user@example.com', type: 'user' }),
+    update: stub(tracker, 'permissions.update', (req?: any) => ({
+      id: req?.permissionId ?? 'perm-1', role: req?.requestBody?.role ?? 'commenter', emailAddress: 'user@example.com', type: 'user',
+    })),
     delete: stub(tracker, 'permissions.delete', {}),
     get: stub(tracker, 'permissions.get', { id: 'perm-1', role: 'reader', emailAddress: 'user@example.com', type: 'user' }),
   };
@@ -82,7 +113,7 @@ export function createDriveMock() {
     list: stub(tracker, 'revisions.list', { revisions: [{ id: '1', modifiedTime: '2026-01-01T10:00:00Z', lastModifyingUser: { displayName: 'User' } }] }),
     get: stub(tracker, 'revisions.get', { id: '1', modifiedTime: '2026-01-01T10:00:00Z', exportLinks: { 'application/pdf': 'https://example.com/export.pdf' } }),
   };
-  return { service: { files, comments, replies, permissions, revisions, drives }, tracker };
+  return { service: { files, comments, replies, permissions, revisions, drives, about }, tracker };
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +162,10 @@ export function createSheetsMock() {
       get: stub(tracker, 'spreadsheets.values.get', { values: [['a', 'b'], ['1', '2']] }),
       update: stub(tracker, 'spreadsheets.values.update', {}),
       append: stub(tracker, 'spreadsheets.values.append', { updates: { updatedCells: 4, updatedRows: 2, updatedRange: 'Sheet1!A1:B2' } }),
+      batchUpdate: stub(tracker, 'spreadsheets.values.batchUpdate', {
+        totalUpdatedCells: 4,
+        responses: [{ updatedRange: 'Sheet1!A1:B2' }, { updatedRange: 'Sheet2!C1' }],
+      }),
     },
   };
   return { service: { spreadsheets }, tracker };
